@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from html import unescape
@@ -19,6 +20,7 @@ from post_contract import is_valid_date
 from r2_client import R2Client
 from scraper import BASE_URL, BLOG_LIST_URL, HEADERS, fetch_official_soup, parse_official_list
 
+HASHED_FILENAME = re.compile(r"(.+)-([0-9a-f]{8})(\.[^./]+)")
 FAILURES = {"unresolved_source", "download_failed", "validation_failed", "live_check_failed",
             "upload_failed", "verification_failed", "skipped_concurrent_change"}
 
@@ -83,18 +85,24 @@ class OfficialBlogLocator:
             return None, "official_post_not_found"
         if not exact and len(matched) > 1:
             return None, "ambiguous_source: multiple official articles match member, date and title"
-        candidates = set()
+        sources = {}
         for post in matched.values():
+            expected = unquote(encode_blog_resource_path(post.author_en, parsed.filename))
+            if expected != unquote(parsed.relative_path):
+                continue
             for image in self._article_images(post):
                 filename = source_filename(image)
-                if filename != parsed.filename:
-                    continue
-                expected = unquote(encode_blog_resource_path(post.author_en, filename))
-                if expected != unquote(parsed.relative_path):
-                    continue
                 parts = urlsplit(image)
-                if parts.scheme == "https" and parts.hostname and parts.username is None:
-                    candidates.add(urlunsplit(parts._replace(fragment="")))
+                if filename and parts.scheme == "https" and parts.hostname and parts.username is None:
+                    sources.setdefault(filename, set()).add(urlunsplit(parts._replace(fragment="")))
+        candidates = sources.get(parsed.filename, set())
+        hashed = HASHED_FILENAME.fullmatch(parsed.filename)
+        if not candidates and hashed:
+            stem, prefix, extension = hashed.groups()
+            for url in sorted(sources.get(stem + extension, ())):
+                download = download_and_validate_image(self.session, url)
+                if download.ok and download.validation.md5.startswith(prefix):
+                    candidates.add(url)
         if len(candidates) != 1:
             return None, "ambiguous_source" if candidates else "filename_not_found_in_official_post"
         return candidates.pop(), None
@@ -141,6 +149,10 @@ def _restore(parsed, source_url, session, r2_client, execute, timeout, retries):
     source = download_and_validate_image(session, source_url, timeout=timeout, max_retries=retries)
     if not source.ok:
         return {"status": "validation_failed" if source.validation else "download_failed", "reason": source.error}
+    if source_filename(source_url) != parsed.filename:
+        hashed = HASHED_FILENAME.fullmatch(parsed.filename)
+        if not hashed or not source.validation.md5.startswith(hashed[2]):
+            return {"status": "validation_failed", "reason": "Source image no longer matches the key's content hash"}
     if not execute:
         return {"status": "ready", "source_sha256": source.validation.sha256, "size": source.validation.size}
     live = check_r2_object(r2_client, parsed, force_r2_get=True)

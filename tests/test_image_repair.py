@@ -58,6 +58,19 @@ class ImageRepairTests(unittest.TestCase):
         self.storage.put_object.assert_not_called()
         self.assertEqual(self.session.get.call_count, 5)
 
+    def test_hash_suffix_requires_the_official_image_to_match(self):
+        digest = validate_image_bytes(self.data).md5[:8]
+        for prefix, expected in ((digest, "ready"), ("00000000", "unresolved_source")):
+            with self.subTest(prefix=prefix):
+                hashed = f"mobPhoto-{prefix}.png"
+                resource = dict(self.resource, url=PHOTO.replace("mobPhoto.png", hashed),
+                                object_key=KEY.replace("mobPhoto.png", hashed))
+                result, = repair_images([resource], self.locator, self.storage)
+                self.assertEqual(result["status"], expected)
+                if expected == "ready":
+                    self.assertEqual(result["source_url"], SOURCE)
+        self.storage.put_object.assert_not_called()
+
     def test_missing_and_corrupt_images_use_same_key_and_distinct_conditions(self):
         expected = validate_image_bytes(self.data).sha256
         for head, data, condition in (

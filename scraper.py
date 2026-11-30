@@ -15,7 +15,7 @@ from blog_resource_urls import (
     encode_blog_resource_path,
     source_filename,
 )
-from image_utils import TRANSIENT_STATUSES, download_and_validate_image, validate_image_file
+from image_utils import TRANSIENT_STATUSES, download_and_validate_image
 from members import NAME_MAP, resolve_member
 from post_contract import BLOCKED_TAGS, atomic_write, has_visible_content, is_valid_date, serialize_frontmatter, validate_post
 from r2_client import R2Client
@@ -100,6 +100,7 @@ class BlogScraper:
         self.updates_dir = os.path.join(self.base_dir, "updates")
         self.new_posts_count = 0
         self.uploaded_resources = {}
+        self.uploaded_urls = {}
         # [新增] 用于记录本次更新的作者
         self.updated_authors = set()
         
@@ -116,35 +117,74 @@ class BlogScraper:
     def parse_list_page(self, page_num):
         return parse_official_list(self.get_soup(f"{BLOG_LIST_URL}?page={page_num}"), page_num)
 
+    @staticmethod
+    def _disambiguate_filename(filename, digest):
+        stem, extension = os.path.splitext(filename)
+        return f"{stem}-{digest[:8]}{extension}"
+
+    def _remote_object_state(self, author_en, filename, validation):
+        if not (hasattr(self.storage, "head_object") and hasattr(self.storage, "build_object_key")):
+            return "absent"
+        key = self.storage.build_object_key(author_en, filename)
+        existing = self.storage.head_object(key)
+        if existing.exists:
+            etag = (existing.etag or "").strip('"').lower()
+            if existing.content_length == validation.size and etag == validation.md5:
+                return "identical"
+            return "different"
+        if existing.status_code == 404 and not existing.is_transient_error:
+            return "absent"
+        raise RuntimeError(f"R2 HeadObject failed for {key}: {existing.error}")
+
+    def _ensure_uploaded(self, author_en, filename, data, validation):
+        relative_path = encode_blog_resource_path(author_en, filename)
+        known_md5 = self.uploaded_resources.get(relative_path)
+        if known_md5 is not None:
+            return "ok" if known_md5 == validation.md5 else "different"
+        state = self._remote_object_state(author_en, filename, validation)
+        if state == "identical":
+            return "ok"
+        if state == "different":
+            return "different"
+
+        if hasattr(self.storage, "put_object") and hasattr(self.storage, "build_object_key"):
+            key = self.storage.build_object_key(author_en, filename)
+            upload = self.storage.put_object(key, data, filename=filename, if_none_match="*")
+            if upload.ok:
+                return "ok"
+            if upload.precondition_failed:
+                state = self._remote_object_state(author_en, filename, validation)
+                return "ok" if state == "identical" else "different"
+            raise RuntimeError(f"R2 upload failed for {relative_path}: {upload.error}")
+
+        path = Path(self.updates_dir) / author_en / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, data)
+        if not self.storage.upload_file(str(path), author_en):
+            raise RuntimeError(f"R2 upload failed for {relative_path}")
+        return "ok"
+
     def handle_image(self, url, author_en):
         filename = source_filename(url)
         if filename is None:
             return None
+        cache_key = (author_en, url)
+        if cache_key in self.uploaded_urls:
+            return self.uploaded_urls[cache_key]
+
+        download = download_and_validate_image(self.session, url)
+        if not download.ok:
+            raise RuntimeError(f"Image download failed for {url}: {download.error}")
+        validation = download.validation
+        if self._ensure_uploaded(author_en, filename, download.data, validation) == "different":
+            filename = self._disambiguate_filename(filename, validation.md5)
+            if self._ensure_uploaded(author_en, filename, download.data, validation) == "different":
+                raise RuntimeError(f"R2 key collision on disambiguated filename {author_en}/{filename}")
+
         relative_path = encode_blog_resource_path(author_en, filename)
         public_url = build_blog_resource_url(relative_path)
-        if relative_path in self.uploaded_resources:
-            if self.uploaded_resources[relative_path] != url:
-                raise RuntimeError(f"Multiple source URLs for {relative_path}")
-            return public_url
-
-        path = Path(self.updates_dir) / author_en / filename
-        validation = validate_image_file(path)
-        if not validation.valid:
-            download = download_and_validate_image(self.session, url)
-            if not download.ok:
-                raise RuntimeError(f"Image download failed for {url}: {download.error}")
-            validation = download.validation
-            path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write(path, download.data)
-
-        existing = None
-        if hasattr(self.storage, "head_object") and hasattr(self.storage, "build_object_key"):
-            existing = self.storage.head_object(self.storage.build_object_key(author_en, filename))
-        identical = (existing and existing.exists and existing.content_length == validation.size
-                     and (existing.etag or "").strip('"').lower() == validation.md5)
-        if not identical and not self.storage.upload_file(str(path), author_en):
-            raise RuntimeError(f"R2 upload failed for {relative_path}")
-        self.uploaded_resources[relative_path] = url
+        self.uploaded_resources[relative_path] = validation.md5
+        self.uploaded_urls[cache_key] = public_url
         return public_url
 
     def process_content(self, post):
@@ -210,6 +250,7 @@ class BlogScraper:
         self.new_posts_count = 0
         self.updated_authors.clear()
         self.uploaded_resources.clear()
+        self.uploaded_urls.clear()
         latest = Path(self.latest_file)
         last_hash = latest.read_text(encoding="utf-8").strip() if latest.is_file() else ""
         output = Path(self.output_root)
