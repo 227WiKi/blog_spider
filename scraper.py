@@ -1,9 +1,11 @@
 import os
 import hashlib
 import re
-import shutil
 import requests
 import sys
+import tempfile
+import time
+from pathlib import Path
 from bs4 import BeautifulSoup
 from dataclasses import dataclass
 from urllib.parse import urljoin
@@ -13,6 +15,9 @@ from blog_resource_urls import (
     encode_blog_resource_path,
     source_filename,
 )
+from image_utils import TRANSIENT_STATUSES, download_and_validate_image, validate_image_file
+from members import NAME_MAP, resolve_member
+from post_contract import BLOCKED_TAGS, atomic_write, has_visible_content, is_valid_date, serialize_frontmatter, validate_post
 from r2_client import R2Client
 
 # Constants
@@ -20,14 +25,6 @@ BASE_URL = "https://nanabunnonijyuuni-mobile.com"
 BLOG_LIST_URL = f"{BASE_URL}/s/n110/diary/official_blog/list"
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.0.0 Safari/537.36'
-}
-
-NAME_MAP = {
-    "天城サリー": "sally", "河瀬詩": "uta", "西條和": "nagomi", "涼花萌": "moe",
-    "相川奈央": "nao", "麻丘真央": "mao", "椎名桜月": "satsuki", "四条月": "luna",
-    "月城咲舞": "emma", "望月りの": "rino", "折本美玲": "mirei", "北原実咲": "misaki",
-    "黒崎ありす": "alice", "橘茉奈": "mana", "桧山依子": "iko", "三雲遥加": "haruka",
-    "南伊織": "minami", "吉沢珠璃": "julie"
 }
 
 @dataclass
@@ -44,6 +41,54 @@ class BlogPost:
         raw_str = f"{self.author_en}-{self.date}-{self.title}"
         return hashlib.md5(raw_str.encode('utf-8')).hexdigest()
 
+def fetch_official_soup(session, url):
+    for attempt in range(1, 4):
+        try:
+            with session.get(url, timeout=15) as response:
+                if response.status_code == 200:
+                    return BeautifulSoup(response.text, "html.parser")
+                if response.status_code not in TRANSIENT_STATUSES:
+                    raise RuntimeError(f"HTTP {response.status_code} for {url}")
+                error = f"HTTP {response.status_code}"
+        except requests.RequestException as exc:
+            error = str(exc)
+        if attempt < 3:
+            time.sleep(attempt)
+    raise RuntimeError(f"Unable to fetch {url}: {error}")
+
+def parse_official_list(soup, page_num):
+    if not soup:
+        raise RuntimeError("Missing official list page")
+    if "記事がありません" in soup.text:
+        return []
+
+    selectors = ("title", "txt", "more", "thumb")
+    columns = [soup.select(f"div.blog-list__{key}") for key in selectors]
+    if not columns[0] or len({len(column) for column in columns}) != 1:
+        raise RuntimeError(f"Unexpected official list layout on page {page_num}")
+    posts = []
+    for title_box, description_box, more_box, thumb_box in zip(*columns):
+        date_tag = title_box.find("p", class_="date")
+        title_tag = title_box.find("p", class_="title")
+        name_tag = title_box.find("p", class_="name")
+        description_tag = description_box.find("p", class_="txt")
+        link_tag = more_box.find("a")
+        image_tag = thumb_box.find("img")
+        raw_author = name_tag.get_text(strip=True) if name_tag else ""
+        member = resolve_member(raw_author)
+        raw_date = date_tag.get_text(strip=True) if date_tag else ""
+        date = raw_date.replace(".", "-").replace("/", "-")
+        description = " ".join(description_tag.get_text().split()) if description_tag else ""
+        style = image_tag.get("style", "") if image_tag else ""
+        thumbnail = re.search(r"url\((.*?)\)", style)
+        cover = urljoin(BASE_URL, thumbnail[1].strip(" \"'")) if thumbnail and "noimage.jpg" not in style else ""
+        posts.append(BlogPost(
+            title_tag.get_text() if title_tag else "", member.name_ja if member else raw_author,
+            member.id if member else "unknown", date, description,
+            link_tag.get("href", "") if link_tag else "", cover,
+        ))
+    return posts
+
 class BlogScraper:
     def __init__(self, storage_client=None):
         self.session = requests.Session()
@@ -54,7 +99,7 @@ class BlogScraper:
         self.output_root = os.path.join(self.base_dir, "blog_output")
         self.updates_dir = os.path.join(self.base_dir, "updates")
         self.new_posts_count = 0
-        self.uploaded_resources = set()
+        self.uploaded_resources = {}
         # [新增] 用于记录本次更新的作者
         self.updated_authors = set()
         
@@ -66,194 +111,158 @@ class BlogScraper:
             sys.exit(1)
 
     def get_soup(self, url):
-        try:
-            resp = self.session.get(url, timeout=15)
-            if resp.status_code != 200: return None
-            return BeautifulSoup(resp.text, "html.parser")
-        except: return None
+        return fetch_official_soup(self.session, url)
 
     def parse_list_page(self, page_num):
-        url = f"{BLOG_LIST_URL}?page={page_num}"
-        soup = self.get_soup(url)
-        if not soup or "記事がありません" in soup.text: return []
-
-        posts = []
-        titles = soup.find_all('div', class_="blog-list__title")
-        descs = soup.find_all('div', class_="blog-list__txt")
-        links = soup.find_all('div', class_="blog-list__more")
-        thumbs = soup.find_all('div', class_="blog-list__thumb")
-        
-        for t, d, l, th in zip(titles, descs, links, thumbs):
-            date_str = t.find('p', class_="date").text.replace(".", "-")
-            title_str = t.find('p', class_="title").text
-            author_raw = t.find('p', class_="name").text
-            author_en = NAME_MAP.get(author_raw, "unknown")
-            desc_text = d.find('p', class_="txt").text.replace("\n","").replace("\u3000"," ")
-            link_url = l.find('a').get('href')
-            thumb_style = th.find("img").attrs.get("style", "")
-            cover_url = " "
-            if "noimage.jpg" not in thumb_style:
-                match = re.search(r'url\((.*?)\)', thumb_style)
-                if match: cover_url = urljoin(BASE_URL, match.group(1))
-
-            posts.append(BlogPost(
-                title=title_str, author_raw=author_raw, author_en=author_en,
-                date=date_str, description=desc_text, link=link_url, cover=cover_url
-            ))
-        return posts
+        return parse_official_list(self.get_soup(f"{BLOG_LIST_URL}?page={page_num}"), page_num)
 
     def handle_image(self, url, author_en):
         filename = source_filename(url)
         if filename is None:
             return None
-
         relative_path = encode_blog_resource_path(author_en, filename)
         public_url = build_blog_resource_url(relative_path)
         if relative_path in self.uploaded_resources:
+            if self.uploaded_resources[relative_path] != url:
+                raise RuntimeError(f"Multiple source URLs for {relative_path}")
             return public_url
 
-        save_dir = os.path.join(self.updates_dir, author_en)
-        os.makedirs(save_dir, exist_ok=True)
-        save_path = os.path.join(save_dir, filename)
+        path = Path(self.updates_dir) / author_en / filename
+        validation = validate_image_file(path)
+        if not validation.valid:
+            download = download_and_validate_image(self.session, url)
+            if not download.ok:
+                raise RuntimeError(f"Image download failed for {url}: {download.error}")
+            validation = download.validation
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(path, download.data)
 
-        if not os.path.exists(save_path):
-            try:
-                r = self.session.get(url, stream=True, timeout=20)
-                r.raise_for_status()
-                with open(save_path, 'wb') as f:
-                    for chunk in r.iter_content(1024):
-                        f.write(chunk)
-            except Exception as e:
-                raise RuntimeError(f"Image download failed for {url}: {e}") from e
-
-        if not self.storage.upload_file(save_path, author_en):
+        existing = None
+        if hasattr(self.storage, "head_object") and hasattr(self.storage, "build_object_key"):
+            existing = self.storage.head_object(self.storage.build_object_key(author_en, filename))
+        identical = (existing and existing.exists and existing.content_length == validation.size
+                     and (existing.etag or "").strip('"').lower() == validation.md5)
+        if not identical and not self.storage.upload_file(str(path), author_en):
             raise RuntimeError(f"R2 upload failed for {relative_path}")
-
-        self.uploaded_resources.add(relative_path)
+        self.uploaded_resources[relative_path] = url
         return public_url
 
-    def process_content(self, post: BlogPost):
-        if post.cover.strip():
-            cover_link = self.handle_image(post.cover, post.author_en)
-            if cover_link:
-                post.cover = cover_link
-
+    def process_content(self, post):
+        if not resolve_member(post.author_raw) or post.author_en == "unknown":
+            raise RuntimeError(f"Unknown member {post.author_raw!r}")
+        if not is_valid_date(post.date) or not post.link:
+            raise RuntimeError("Invalid post date or missing official link")
         full_link = urljoin(BASE_URL, post.link)
         soup = self.get_soup(full_link)
-        if not soup: return ""
-        if soup.find('div', class_="btnTweet"): soup.find('div', class_="btnTweet").decompose()
-        
-        content_div = soup.find('div', class_="blog_detail__main")
-        if not content_div: return ""
-
-        for p in content_div.find_all('p'):
-            if p.get('style'): p['style'] = re.sub(r'(caret-color|color):[^;]+;?', '', p['style'])
-
-        for img in content_div.find_all('img'):
-            src = img.get('src')
-            if src:
-                abs_src = urljoin(BASE_URL, src)
-                new_link = self.handle_image(abs_src, post.author_en)
-                if new_link:
-                    img['src'] = new_link
-
-        return str(content_div)
-
-    def save_markdown(self, post: BlogPost, content_html):
-        post_id = post.get_id()
-        filename = f"{post_id}.md"
-        cover_link = ""
+        content = soup.find("div", class_="blog_detail__main") if soup else None
+        if content is None:
+            raise RuntimeError("Missing blog_detail__main")
+        for tag in content.select(".btnTweet"):
+            tag.decompose()
+        for tag in content.find_all(list(BLOCKED_TAGS)):
+            tag.decompose()
+        for paragraph in content.find_all("p", style=True):
+            paragraph["style"] = re.sub(r"(?:^|(?<=;))\s*(?:caret-color|color)\s*:[^;]+;?", "", paragraph["style"])
+        for image in content.find_all("img"):
+            source = image.get("src", "").strip()
+            new_link = self.handle_image(urljoin(full_link, source), post.author_en) if source else None
+            if not new_link:
+                raise RuntimeError(f"Missing or unsupported image source: {source!r}")
+            image["src"] = new_link
+            image.attrs.pop("srcset", None)
         if post.cover.strip():
-             cover_link = post.cover
+            cover = self.handle_image(post.cover, post.author_en)
+            if not cover:
+                raise RuntimeError(f"Unsupported cover source: {post.cover!r}")
+            post.cover = cover
+        body = str(content)
+        if not has_visible_content(body):
+            raise RuntimeError("Empty blog content")
+        return body
 
-        md_content = (
-            "---\n"
-            f"title: {post.title}\n"
-            f"date: {post.date}\n"
-            f"tags: {post.author_raw}\n"
-            "categories: \n- 成员博客\n- " + post.author_raw + "\n"
-            f"description: {post.description}\n"
-            f"{'cover: ' + cover_link + chr(10) if cover_link else ''}"
-            "---\n"
-            f"{content_html}"
-        )
-
-        os.makedirs(self.output_root, exist_ok=True)
-        with open(os.path.join(self.output_root, filename), 'w', encoding='utf-8') as f:
-            f.write(md_content)
+    def save_markdown(self, post, content_html):
+        filename = f"{post.get_id()}.md"
+        frontmatter = serialize_frontmatter(post.title, post.date, post.author_raw,
+                                          post.description, post.cover.strip() or None)
+        markdown = frontmatter + content_html + "\n"
+        result = validate_post(filename, markdown, require_translated=False)
+        if not result.valid:
+            raise ValueError(". ".join(issue.message for issue in result.issues))
+        output = Path(self.output_root)
+        output.mkdir(parents=True, exist_ok=True)
+        atomic_write(output / filename, markdown.encode("utf-8"))
         self.new_posts_count += 1
         self.updated_authors.add(post.author_raw)
 
     def run(self):
-        last_hash = ""
-        if os.path.exists(self.latest_file):
-            with open(self.latest_file, 'r', encoding='utf-8') as f:
-                content = f.read().strip()
-                if content: last_hash = content
-        
-        if os.path.exists(self.output_root): shutil.rmtree(self.output_root)
-        if os.path.exists(self.updates_dir): shutil.rmtree(self.updates_dir)
-        os.makedirs(self.output_root)
-        os.makedirs(self.updates_dir)
+        if self.updates_dir != os.path.join(self.base_dir, "updates"):
+            return self._run()
+        original_cache = self.updates_dir
+        with tempfile.TemporaryDirectory(prefix="blog_spider_images_") as cache:
+            self.updates_dir = cache
+            try:
+                return self._run()
+            finally:
+                self.updates_dir = original_cache
 
-        print(f"=== 22/7 Blog Scraper Started ===")
-        print(f"Target R2 Prefix: {self.storage.root_folder_path}")
-        
+    def _run(self):
+        self.failed_posts = []
+        self.new_posts_count = 0
+        self.updated_authors.clear()
+        self.uploaded_resources.clear()
+        latest = Path(self.latest_file)
+        last_hash = latest.read_text(encoding="utf-8").strip() if latest.is_file() else ""
+        output = Path(self.output_root)
+        output.mkdir(parents=True, exist_ok=True)
+        authors_file = Path(self.base_dir) / "authors.txt"
+        authors_file.unlink(missing_ok=True)
+        print(f"[INFO] Scraping 22/7 blogs into R2 prefix {self.storage.root_folder_path}")
+        new_latest = None
+        seen = set()
         page = 0
-        new_latest_hash = None
-        has_new_posts = False
-
         while True:
-            posts = self.parse_list_page(page)
-            if not posts: 
-                print("\n[INFO] No more pages available.")
+            try:
+                posts = self.parse_list_page(page)
+            except Exception as error:
+                self.failed_posts.append((None, f"page {page}", str(error)))
+                tqdm.write(f"[ERROR] List page {page}: {error}")
                 break
-
-            for post in tqdm(
-                posts, 
-                desc=f"Page {page}", 
-                unit="post",
-                ncols=100,
-                bar_format='{l_bar}{bar:30}| {n_fmt}/{total_fmt} [{elapsed}]'
-            ):
-                current_hash = post.get_id()
-                
-                if last_hash and current_hash == last_hash:
-                    tqdm.write(f"\n[INFO] Reached previous hash: {post.title}. Stopping.")
-                    
-                    if has_new_posts:
-                        if self.updated_authors:
-                            with open("authors.txt", "w", encoding="utf-8") as f:
-                                f.write(", ".join(sorted(self.updated_authors)))
-
-                        if new_latest_hash:
-                            with open(self.latest_file, 'w', encoding='utf-8') as f:
-                                f.write(new_latest_hash)
-                        print("[INFO] Latest hash updated locally.")
-                    else:
-                        print("[INFO] No new posts found.")
-                    return
-
-                if new_latest_hash is None: new_latest_hash = current_hash
-                
-                tqdm.write(f"[SCRAPING] {post.title} ({post.author_raw})")
-                content = self.process_content(post)
-                self.save_markdown(post, content)
-                has_new_posts = True
-            
+            if not posts:
+                break
+            reached_latest = False
+            page_has_new_ids = False
+            for post in tqdm(posts, desc=f"Page {page}", unit="post"):
+                post_id = post.get_id()
+                if post_id == last_hash:
+                    reached_latest = True
+                    break
+                if post_id in seen:
+                    continue
+                seen.add(post_id)
+                page_has_new_ids = True
+                new_latest = new_latest or post_id
+                try:
+                    self.save_markdown(post, self.process_content(post))
+                except Exception as error:
+                    self.failed_posts.append((post_id, post.title, str(error)))
+                    tqdm.write(f"[ERROR] {post_id} {post.title}: {error}")
+            if reached_latest:
+                break
+            if not page_has_new_ids:
+                self.failed_posts.append((None, f"page {page}", "Official list repeated without new IDs"))
+                tqdm.write(f"[ERROR] Official list repeated on page {page}")
+                break
             page += 1
+        if self.updated_authors:
+            atomic_write(authors_file, ", ".join(sorted(self.updated_authors)).encode("utf-8"))
+        if new_latest and not self.failed_posts:
+            atomic_write(latest, new_latest.encode("ascii"))
+        print(f"[INFO] Scrape results: {self.new_posts_count} succeeded, {len(self.failed_posts)} failed")
+        return int(bool(self.failed_posts))
 
-        if has_new_posts:
-            if self.updated_authors:
-                with open("authors.txt", "w", encoding="utf-8") as f:
-                    f.write(", ".join(sorted(self.updated_authors)))
-                    
-            if new_latest_hash:
-                with open(self.latest_file, 'w', encoding='utf-8') as f:
-                    f.write(new_latest_hash)
-            print(f"\n[INFO] Full scrape complete. New posts: {self.new_posts_count}")
 
 if __name__ == "__main__":
     from dotenv import load_dotenv
+
     load_dotenv()
-    BlogScraper().run()
+    raise SystemExit(BlogScraper().run())

@@ -8,6 +8,7 @@ from blog_resource_urls import (
     build_blog_resource_url,
     encode_blog_resource_path,
     migrate_legacy_blog_resource_url,
+    parse_blog_resource_url,
     source_filename,
 )
 from migrate_legacy_blog_urls import migrate_paths, transform_text
@@ -58,6 +59,17 @@ class BlogResourceUrlTests(unittest.TestCase):
             encode_blog_resource_path("iko", "写真 (2).jpg"),
             "iko/%E5%86%99%E7%9C%9F%20%282%29.jpg",
         )
+
+    def test_public_url_resolves_exact_decoded_key(self):
+        url = "https://RES.227wiki.eu.org/archive/blog/iko/%E5%86%99%E7%9C%9F%20%282%29.jpg?v=1#photo"
+        result = parse_blog_resource_url(url)
+        self.assertEqual(result.object_key, "archive/blog/iko/写真 (2).jpg")
+        self.assertEqual((result.query, result.fragment), ("v=1", "photo"))
+        override = parse_blog_resource_url("https://cdn.test/blog/iko/file.jpg", "https://cdn.test/blog", "photos")
+        self.assertEqual(override.object_key, "photos/iko/file.jpg")
+        for url in ("https://cdn.test/blog/iko/file.jpg", "https://res.227wiki.eu.org/archive/blog/iko/%2e%2e",
+                    "https://res.227wiki.eu.org/archive/blog/iko/a%2fb.jpg", "https://res.227wiki.eu.org/archive/blog/iko/a%ZZ.jpg"):
+            self.assertIsNone(parse_blog_resource_url(url))
 
     def test_base_url_can_be_overridden_once(self):
         with patch.dict(os.environ, {"BLOG_RESOURCE_BASE_URL": "https://cdn.test/blog/"}):

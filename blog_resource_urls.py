@@ -1,4 +1,7 @@
 import os
+import re
+from dataclasses import dataclass
+from typing import Optional
 from urllib.parse import quote, unquote, urlsplit
 
 
@@ -97,3 +100,55 @@ def migrate_legacy_blog_resource_url(url, base_url=None):
     if parsed.fragment:
         migrated += f"#{parsed.fragment}"
     return migrated
+
+
+@dataclass(frozen=True)
+class ParsedBlogResourceUrl:
+    url: str
+    relative_path: str
+    author: str
+    filename: str
+    object_key: str
+    query: str
+    fragment: str
+
+
+def r2_blog_prefix():
+    return os.getenv("R2_BLOG_PREFIX", "archive/blog").strip("/")
+
+
+def parse_blog_resource_url(url, base_url=None, r2_prefix=None) -> Optional[ParsedBlogResourceUrl]:
+    """Reverse the public URL mapping without losing the original key spelling."""
+    if not isinstance(url, str) or re.search(r"[\x00-\x20\x7f\\]", url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        base = urlsplit((base_url or blog_resource_base_url()).rstrip("/"))
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname or parsed.username is not None
+            or (parsed.scheme, parsed.hostname, parsed.port) != (base.scheme, base.hostname, base.port)
+        ):
+            return None
+        path_prefix = base.path + "/"
+        if not parsed.path.startswith(path_prefix):
+            return None
+        relative_path = parsed.path[len(path_prefix):]
+        if not _validate_relative_path(relative_path) or re.search(r"%(?![0-9a-fA-F]{2})", relative_path):
+            return None
+        parts = [unquote(part, errors="strict") for part in relative_path.split("/")]
+    except ValueError:
+        return None
+    if any(part in {"", ".", ".."} or re.search(r"[\x00-\x1f\x7f/\\]", part) for part in parts):
+        return None
+    if not _validate_relative_path("/".join(parts)):
+        return None
+    prefix = r2_blog_prefix() if r2_prefix is None else r2_prefix.strip("/")
+    author, *filename_parts = parts
+    filename = "/".join(filename_parts)
+    key = "/".join(filter(None, (prefix, author, filename)))
+    return ParsedBlogResourceUrl(url, relative_path, author, filename, key, parsed.query, parsed.fragment)
+
+
+def is_blog_resource_url(url, base_url=None):
+    return parse_blog_resource_url(url, base_url=base_url) is not None
