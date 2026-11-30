@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 
 from members import MEMBER_NAMES_MARKER, member_name_lines, resolve_member
 from post_contract import (
-    LANGUAGE_CLASSES, PLACEHOLDER, assemble_bilingual_body, atomic_write, author_names,
+    LANGUAGE_CLASSES, PLACEHOLDER, VOID_TAGS, assemble_bilingual_body, atomic_write, author_names,
     extract_image_urls_from_html_or_markdown, find_dangerous_html, has_visible_content,
     html_structure, read_frontmatter, split_frontmatter, update_frontmatter_translated, validate_post,
 )
@@ -31,7 +31,7 @@ EMOJI = re.compile(
 )
 KAOMOJI = re.compile(r"[（(][^()（）\n]{1,45}[）)]")
 WORD_RUN = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u3400-\u9fff]{2}")
-WEB_LINK = re.compile(r"https?://[^\s<>\"'）。，！？、]+", re.I)
+WEB_LINK = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.I)
 _client = None
 
 
@@ -109,14 +109,16 @@ def clean_model_output(text):
 
 
 def _visible_text(fragment):
-    return BeautifulSoup(fragment, "html.parser").get_text()
+    return BeautifulSoup(fragment, "html.parser").get_text("\n")
 
 
 def _kaomoji(text):
     # Typographic faces have symbols but no run of Japanese or Chinese words, so
-    # translated asides such as （たのしかった〜） are left out.
+    # translated asides such as （たのしかった〜） and parenthesized URLs are left out.
     return [match[0] for match in KAOMOJI.finditer(text)
-            if re.search(r"[^\w\s.,，。?!？！:：'\"-]", match[0][1:-1]) and not WORD_RUN.search(match[0])]
+            if re.search(r"[^\w\s.,，。?!？！:：'\"-]", match[0][1:-1])
+            and not WORD_RUN.search(match[0])
+            and not WEB_LINK.search(match[0])]
 
 
 def _keeps_in_order(items, text):
@@ -127,6 +129,49 @@ def _keeps_in_order(items, text):
             return False
         position += len(item)
     return True
+
+
+def _visible_links(text):
+    links = []
+    for raw in WEB_LINK.findall(text):
+        url = raw.rstrip(".,;:!?'")
+        while (url.endswith(")") and url.count(")") > url.count("(")) or (
+            url.endswith("]") and url.count("]") > url.count("[")
+        ):
+            url = url[:-1].rstrip(".,;:!?'")
+        links.append(url)
+    return links
+
+
+def _split_br_events(events):
+    non_br = []
+    br_contexts = []
+    stack = []
+    for event in events:
+        if event[:2] == ("start", "br"):
+            br_contexts.append((stack[-1] if stack else None, event[2]))
+        else:
+            non_br.append(event)
+            if event[0] == "start" and event[1] not in VOID_TAGS:
+                stack.append(event[1])
+            elif event[0] == "end" and stack and stack[-1] == event[1]:
+                stack.pop()
+    return non_br, br_contexts
+
+
+def _structure_compatible(original_events, translated_events):
+    orig_non_br, orig_br = _split_br_events(original_events)
+    trans_non_br, trans_br = _split_br_events(translated_events)
+    if orig_non_br != trans_non_br:
+        return False
+    if not orig_br:
+        return not trans_br
+    orig_br_contexts = set(orig_br)
+    if not trans_br or any(ctx not in orig_br_contexts for ctx in trans_br):
+        return False
+    min_br = max(1, len(orig_br) // 2)
+    max_br = max(len(orig_br) + 4, (len(orig_br) * 3) // 2)
+    return min_br <= len(trans_br) <= max_br
 
 
 def validate_translation_output(original_body, translated_html):
@@ -141,12 +186,12 @@ def validate_translation_output(original_body, translated_html):
     original = html_structure(original_body)
     translated = html_structure(translated_html)
     issues.extend(translated.errors)
-    if original.events != translated.events:
+    if not _structure_compatible(original.events, translated.events):
         issues.append("HTML structure or attributes changed")
     if extract_image_urls_from_html_or_markdown(original_body) != extract_image_urls_from_html_or_markdown(translated_html):
         issues.append("Image URLs or their order changed")
     original_text, translated_text = _visible_text(original_body), _visible_text(translated_html)
-    if WEB_LINK.findall(original_text) != WEB_LINK.findall(translated_text):
+    if _visible_links(original_text) != _visible_links(translated_text):
         issues.append("Visible link destinations changed")
     if EMOJI.findall(original_text) != EMOJI.findall(translated_text) or not _keeps_in_order(_kaomoji(original_text), translated_text):
         issues.append("Emoji or kaomoji changed")

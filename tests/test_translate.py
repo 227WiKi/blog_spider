@@ -115,6 +115,30 @@ class TranslateTests(unittest.TestCase):
                 self.assertIn('[ABORT]', log)
                 self.assertEqual(written, FRONTMATTER + BODY)
 
+    def test_visible_links_ignore_following_text_across_breaks_and_prose(self):
+        anchor = '<a href="https://example.com/a">https://example.com/a</a>'
+        original = f'<p>{anchor}<br/>そういえば (https://example.com/b) https://example.com/cお時間合う方</p>'
+        translated = f'<p>{anchor}<br/>说起来 （https://example.com/b） https://example.com/c有空的话</p>'
+
+        self.assertEqual(translate.validate_translation_output(original, translated), (True, []))
+        changed = translated.replace('https://example.com/c', 'https://example.com/d')
+        self.assertIn('Visible link destinations changed', translate.validate_translation_output(original, changed)[1])
+
+    def test_br_variance_allowed_while_structure_and_br_bounds_remain_strict(self):
+        original = '<p><strong>見出し</strong>' + '<br/>本文' * 10 + '</p>'
+        translated = '<p><strong>标题</strong>' + '<br/>正文' * 8 + '</p>'
+
+        self.assertEqual(translate.validate_translation_output(original, translated), (True, []))
+        for source, candidate in (
+            (original, translated.replace('<br/>', '')),
+            (original, translated.replace('<br/>', '', 4)),
+            (original, translated.replace('<br/>', '<br class="x"/>', 1)),
+            (original, translated.replace('标题</strong><br/>', '标题<br/></strong>', 1)),
+            (original.replace('<br/>', ''), translated),
+        ):
+            with self.subTest(source=source, candidate=candidate):
+                self.assertIn('HTML structure or attributes changed', translate.validate_translation_output(source, candidate)[1])
+
     def test_translated_asides_are_not_mistaken_for_kaomoji(self):
         original = "<p>楽しかった（たのしかった〜）(*>_<*)</p>"
         self.assertTrue(translate.validate_translation_output(original, "<p>好开心（好开心〜）(*>_<*)</p>")[0])
