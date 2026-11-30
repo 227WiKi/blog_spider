@@ -197,7 +197,7 @@ Configure these in the `227WiKi/blog_spider` repository settings.
 | --- | --- | --- |
 | `GEMINI_API_KEY` | secret | Translation. Only this repository needs it. |
 | `API_TOKEN_GITHUB` | secret | Checkout and push for both target repositories. Needs `contents: write` on `227WiKi/blog` and `227WiKi/227wiki-astro`. |
-| `ASTRO_BLOG_BRANCH` | optional variable | Branch of `227WiKi/227wiki-astro` that receives the mirror. Defaults to `dev`. |
+| `ASTRO_BLOG_BRANCH` | optional variable | Branch of `227WiKi/227wiki-astro` that receives the mirror. Defaults to `main`. |
 | `GEMINI_MODEL` | optional variable | Gemini model ID. Defaults to `gemini-4-hydrogen`. |
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME` | secrets | Media upload (unchanged). |
 | `R2_ENDPOINT` | variable | Optional R2 endpoint override (unchanged). |

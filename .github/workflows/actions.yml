@@ -19,8 +19,8 @@ env:
   BLOG_BRANCH: master
   BLOG_POSTS_PATH: source/_posts
   ASTRO_REPOSITORY: 227WiKi/227wiki-astro
-  # Use the repository override when set. CI defaults to the Wiki's dev branch.
-  ASTRO_BRANCH: ${{ vars.ASTRO_BLOG_BRANCH || 'dev' }}
+  # Use the repository override when set. CI defaults to the Wiki's main branch.
+  ASTRO_BRANCH: ${{ vars.ASTRO_BLOG_BRANCH || 'main' }}
   ASTRO_POSTS_PATH: src/content/blog
   # Upper bound of mirrored posts one run may delete after they left the blog repository.
   MIRROR_MAX_DELETIONS: '5'
