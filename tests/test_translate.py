@@ -95,6 +95,7 @@ class TranslateTests(unittest.TestCase):
         prompt = translate.load_system_prompt(translate.DEFAULT_PROMPT_PATH)
         self.assertIn("茉喵", prompt)
         self.assertIn("望月りの → 望月莉乃", prompt)
+        self.assertIn("なお → 奈央", prompt)
         self.assertNotIn("{{", prompt)
         client = Mock()
         with patch.object(translate, "get_client", return_value=client), patch.dict("os.environ", {}, clear=True):
