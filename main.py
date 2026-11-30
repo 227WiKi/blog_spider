@@ -5,4 +5,4 @@ if __name__ == "__main__":
     load_dotenv()
     
     scraper = BlogScraper()
-    scraper.run()
+    raise SystemExit(scraper.run())

@@ -2,3 +2,6 @@ requests
 beautifulsoup4
 tqdm
 python-dotenv
+google-genai
+PyYAML
+Pillow

@@ -2,11 +2,28 @@ name: Daily Update
 
 on:
   schedule:
-    - cron: '0 */12 * * *' 
+    - cron: '0 */12 * * *'
   workflow_dispatch:      # Allow manual trigger
 
 permissions:
   contents: write
+
+# One run at a time owns the blog data. A newer run waits for the running one
+# instead of cancelling it in the middle of a push or a translation.
+concurrency:
+  group: blog-pipeline
+  cancel-in-progress: false
+
+env:
+  BLOG_REPOSITORY: 227WiKi/blog
+  BLOG_BRANCH: master
+  BLOG_POSTS_PATH: source/_posts
+  ASTRO_REPOSITORY: 227WiKi/227wiki-astro
+  # Use the repository override when set. CI defaults to the Wiki's dev branch.
+  ASTRO_BRANCH: ${{ vars.ASTRO_BLOG_BRANCH || 'dev' }}
+  ASTRO_POSTS_PATH: src/content/blog
+  # Upper bound of mirrored posts one run may delete after they left the blog repository.
+  MIRROR_MAX_DELETIONS: '5'
 
 jobs:
   scrape-and-upload:
@@ -19,7 +36,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v6
       with:
-        python-version: '3.9'
+        python-version: '3.10'
         cache: pip
 
     - name: Install dependencies
@@ -32,7 +49,16 @@ jobs:
         PYTHONDONTWRITEBYTECODE: '1'
       run: python -m unittest discover -s tests -v
 
+    - name: Configure Git identity
+      run: |
+        git config --global user.name "22/7 WiKi Bot"
+        git config --global user.email "bot@227wiki.eu.org"
+
+    # Scraping problems must not block translation retries or mirror repair,
+    # so the steps below record their outcome and the last step fails the run.
     - name: Validate R2 credentials and bucket access
+      id: r2
+      continue-on-error: true
       env:
         R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
         R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -42,6 +68,9 @@ jobs:
       run: python validate_r2.py
 
     - name: Run Scraper (main.py)
+      id: scrape
+      if: steps.r2.outcome == 'success'
+      continue-on-error: true
       env:
         # Map GitHub Secrets to Environment Variables
         R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -53,60 +82,141 @@ jobs:
         R2_BLOG_PREFIX: archive/blog
       run: python main.py
 
-
-    - name: Checkout Target Blog Repository
+    - name: Checkout Blog Repository
       uses: actions/checkout@v6
       with:
-        repository: '227WiKi/blog'
+        repository: ${{ env.BLOG_REPOSITORY }}
         token: ${{ secrets.API_TOKEN_GITHUB }}
         path: target_repo
-        ref: master 
+        ref: ${{ env.BLOG_BRANCH }}
 
-    - name: Copy and Merge Files
-      run: |
-        mkdir -p target_repo/source/_posts
-        
-        cp -r -v blog_output/. target_repo/source/_posts/
-        
-        echo "Files copied successfully."
+    - name: Checkout Astro Repository
+      id: astro
+      if: env.ASTRO_BRANCH != ''
+      continue-on-error: true
+      uses: actions/checkout@v6
+      with:
+        repository: ${{ env.ASTRO_REPOSITORY }}
+        token: ${{ secrets.API_TOKEN_GITHUB }}
+        path: astro_repo
+        ref: ${{ env.ASTRO_BRANCH }}
 
-    - name: Commit and Push Changes
-      working-directory: target_repo
+    # Nothing is pushed here. Without write access no original is merged and no
+    # translation is requested, so API quota is not spent on results that cannot be saved.
+    - name: Check write access to the blog repository
+      id: blog_access
+      continue-on-error: true
+      run: git -C target_repo push --dry-run origin "HEAD:refs/heads/$BLOG_BRANCH"
+
+    - name: Push original posts to the blog repository
+      id: originals
+      if: steps.scrape.outcome == 'success' && steps.blog_access.outcome == 'success'
+      continue-on-error: true
+      run: >
+        python distribute.py merge-originals
+        --source blog_output --authors-file authors.txt
+        --repo target_repo --posts-path "$BLOG_POSTS_PATH" --branch "$BLOG_BRANCH"
+
+    # Publish the untranslated backup and cursor in the same scraper commit.
+    - name: Backup untranslated posts and update scrape progress
+      id: progress
+      if: steps.originals.outcome == 'success'
+      continue-on-error: true
       run: |
-        git config user.name "22/7 WiKi Bot"
-        git config user.email "bot@227wiki.eu.org"
-        
-        git add source/_posts
-        
-        if git diff --staged --quiet; then
-          echo "No changes to commit (No new posts)."
-        else
-          echo "New posts detected. Committing..."
-          
-          if [ -f ../authors.txt ]; then
-             AUTHOR_LIST=$(cat ../authors.txt)
-             COMMIT_MSG="feat: add new posts by $AUTHOR_LIST"
-          else
-             COMMIT_MSG="feat: auto-add new blog posts via scraper"
-          fi
-          
-          echo "Commit Message: $COMMIT_MSG"
-          
-          git commit -m "$COMMIT_MSG"
-          
-          git push origin HEAD:master
+        backup_paths=$(mktemp "${RUNNER_TEMP:-/tmp}/blog-backup-paths.XXXXXX")
+        trap 'rm -f -- "$backup_paths"' EXIT
+        python distribute.py backup-originals --source blog_output --backup-root . --paths-file "$backup_paths"
+        if [[ -s "$backup_paths" ]]; then
+          git add --pathspec-from-file="$backup_paths"
         fi
-
-    - name: Update Progress Hash
-      # Commit the 'latest' file back to this repo so next run knows where to start
-      run: |
-        git config --global user.name "22/7 WiKi Bot"
-        git config --global user.email "bot@227wiki.eu.org"
-        # Check if 'latest' file has changed
-        if [[ -n $(git status --porcelain latest) ]]; then
-          git add latest
-          git commit -m "chore: update scrape progress [skip ci]"
+        if ! git diff --quiet -- latest; then
+          git add -- latest
+        fi
+        if git diff --cached --quiet; then
+          echo "No backup or progress changes to commit."
+        else
+          git commit -m "chore: back up original blog posts and update progress [skip ci]"
           git push
-        else
-          echo "No progress update needed."
         fi
+
+    - name: Mirror original posts to the Astro repository
+      id: mirror_originals
+      if: steps.astro.outcome == 'success'
+      continue-on-error: true
+      run: >
+        python distribute.py mirror
+        --source-repo target_repo --source-path "$BLOG_POSTS_PATH" --source-branch "$BLOG_BRANCH"
+        --source-name "$BLOG_REPOSITORY"
+        --repo astro_repo --posts-path "$ASTRO_POSTS_PATH" --branch "$ASTRO_BRANCH"
+        --prune --max-deletions "$MIRROR_MAX_DELETIONS"
+
+    # Reads the blog repository itself, so posts left untranslated by earlier
+    # runs are retried even when this run scraped nothing.
+    - name: Translate untranslated posts
+      id: translate
+      if: steps.blog_access.outcome == 'success'
+      continue-on-error: true
+      env:
+        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+      run: python translate.py --posts-dir "target_repo/$BLOG_POSTS_PATH"
+
+    # Also runs after a failed or cancelled translation step to keep the posts it finished.
+    - name: Push translated posts to the blog repository
+      id: translations
+      if: always() && steps.translate.outcome != '' && steps.translate.outcome != 'skipped'
+      continue-on-error: true
+      run: >
+        python distribute.py push-translations
+        --repo target_repo --posts-path "$BLOG_POSTS_PATH" --branch "$BLOG_BRANCH"
+
+    - name: Mirror translated posts to the Astro repository
+      id: mirror_translations
+      if: steps.astro.outcome == 'success'
+      continue-on-error: true
+      run: >
+        python distribute.py mirror
+        --source-repo target_repo --source-path "$BLOG_POSTS_PATH" --source-branch "$BLOG_BRANCH"
+        --source-name "$BLOG_REPOSITORY"
+        --repo astro_repo --posts-path "$ASTRO_POSTS_PATH" --branch "$ASTRO_BRANCH"
+        --prune --max-deletions "$MIRROR_MAX_DELETIONS"
+
+    - name: Verify synchronization
+      id: verify
+      if: steps.astro.outcome == 'success'
+      continue-on-error: true
+      run: >
+        python distribute.py verify
+        --source-repo target_repo --source-path "$BLOG_POSTS_PATH" --source-branch "$BLOG_BRANCH"
+        --repo astro_repo --posts-path "$ASTRO_POSTS_PATH" --branch "$ASTRO_BRANCH"
+
+    - name: Report pipeline status
+      if: always()
+      env:
+        OUTCOMES: >-
+          r2=${{ steps.r2.outcome }}
+          scrape=${{ steps.scrape.outcome }}
+          astro-checkout=${{ steps.astro.outcome }}
+          blog-write-access=${{ steps.blog_access.outcome }}
+          originals=${{ steps.originals.outcome }}
+          progress=${{ steps.progress.outcome }}
+          mirror-originals=${{ steps.mirror_originals.outcome }}
+          translate=${{ steps.translate.outcome }}
+          translations=${{ steps.translations.outcome }}
+          mirror-translations=${{ steps.mirror_translations.outcome }}
+          verify=${{ steps.verify.outcome }}
+      run: |
+        status=0
+        for entry in $OUTCOMES; do
+          outcome=${entry#*=}
+          echo "${entry%%=*}: ${outcome:-not run}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$outcome" == failure || "$outcome" == cancelled ]]; then status=1; fi
+        done
+        if [[ -z "$ASTRO_BRANCH" ]]; then
+          echo "::error::The Astro target branch resolved to an empty value."
+          status=1
+        fi
+        if [[ "$status" != 0 ]]; then
+          echo "::error::Some steps did not complete. The next run retries them from the repository state."
+        fi
+        exit "$status"
