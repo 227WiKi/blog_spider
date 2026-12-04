@@ -3,8 +3,8 @@ import unittest
 from post_contract import assemble_bilingual_body, read_frontmatter, serialize_frontmatter, split_frontmatter, validate_post
 
 FILENAME = "0" * 32 + ".md"
-PHOTO = "https://res.227wiki.eu.org/archive/blog/mao/mobPhoto.png"
-PHOTO_2 = "https://res.227wiki.eu.org/archive/blog/mao/mobOther.png"
+PHOTO = "https://blog-res.227wiki.eu.org/mao/mobPhoto.png"
+PHOTO_2 = "https://blog-res.227wiki.eu.org/mao/mobOther.png"
 
 
 class PostContractTests(unittest.TestCase):

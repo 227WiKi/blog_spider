@@ -104,11 +104,13 @@ class BlogScraper:
         # [新增] 用于记录本次更新的作者
         self.updated_authors = set()
         
-        # R2 remains the uploader so generated URLs are never published first.
+        # Object storage remains the uploader so generated URLs are never published first.
         self.storage = storage_client or R2Client()
-        print("[INFO] Initializing Cloudflare R2 connection...")
+        raw_label = getattr(self.storage, "backend_label", None)
+        backend_label = raw_label if isinstance(raw_label, str) else "Cloudflare R2"
+        print(f"[INFO] Initializing {backend_label} connection...")
         if not self.storage.connect():
-            print("[ERROR] Failed to configure Cloudflare R2. Exiting.")
+            print(f"[ERROR] Failed to configure {backend_label}. Exiting.")
             sys.exit(1)
 
     def get_soup(self, url):
@@ -149,7 +151,10 @@ class BlogScraper:
 
         if hasattr(self.storage, "put_object") and hasattr(self.storage, "build_object_key"):
             key = self.storage.build_object_key(author_en, filename)
-            upload = self.storage.put_object(key, data, filename=filename, if_none_match="*")
+            put_kwargs = {"filename": filename}
+            if getattr(self.storage, "supports_conditional_writes", True):
+                put_kwargs["if_none_match"] = "*"
+            upload = self.storage.put_object(key, data, **put_kwargs)
             if upload.ok:
                 return "ok"
             if upload.precondition_failed:

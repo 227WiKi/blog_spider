@@ -63,7 +63,7 @@ class ScraperResourceTests(unittest.TestCase):
 
             self.assertEqual(
                 public_url,
-                "https://res.227wiki.eu.org/archive/blog/iko/S__34037763.jpg",
+                "https://blog-res.227wiki.eu.org/iko/S__34037763.jpg",
             )
             self.assertEqual(storage.uploads[0][1], "iko")
             self.assertEqual(storage.uploads[0][0].name, "S__34037763.jpg")
@@ -196,6 +196,23 @@ class ScraperResourceTests(unittest.TestCase):
             self.assertEqual((root / 'latest').read_text(), old.get_id())
             self.assertEqual((root / 'authors.txt').read_text(), '麻丘真央')
             self.assertEqual(historical.read_bytes(), b'archived bytes')
+
+
+    def test_b2_upload_omits_if_none_match_when_conditional_writes_unsupported(self):
+        storage = Mock(spec=R2Client)
+        storage.supports_conditional_writes = False
+        storage.root_folder_path = ""
+        storage.build_object_key.side_effect = lambda author, filename: f"{author}/{filename}"
+        storage.head_object.return_value = R2ObjectInfo(False, f"mao/{FILENAME}", 404)
+        storage.put_object.return_value = R2UploadResult(True, f"mao/{FILENAME}", 200)
+        scraper = BlogScraper(storage_client=storage)
+        scraper.session.get = Mock(return_value=http_response(200, png_bytes()))
+
+        url = scraper.handle_image(URLS[0], "mao")
+        self.assertEqual(url, public_url(FILENAME))
+        storage.put_object.assert_called_once()
+        self.assertEqual(storage.put_object.call_args.args[0], f"mao/{FILENAME}")
+        self.assertEqual(storage.put_object.call_args.kwargs, {"filename": FILENAME})
 
 
 if __name__ == "__main__":

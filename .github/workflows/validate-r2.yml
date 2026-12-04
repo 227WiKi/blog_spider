@@ -34,11 +34,20 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -m unittest discover -s tests -v
 
-      - name: Validate R2 credentials and bucket access
+      - name: Validate storage credentials and bucket access
         env:
+          B2_ENDPOINT: ${{ vars.B2_ENDPOINT || ((secrets.B2_BUCKET_NAME != '' || secrets.B2_ACCESS_KEY_ID != '') && 'https://s3.us-east-005.backblazeb2.com' || '') }}
+          B2_REGION: ${{ vars.B2_REGION }}
+          B2_BUCKET_NAME: ${{ secrets.B2_BUCKET_NAME }}
+          B2_ACCESS_KEY_ID: ${{ secrets.B2_ACCESS_KEY_ID }}
+          B2_SECRET_ACCESS_KEY: ${{ secrets.B2_SECRET_ACCESS_KEY }}
+          B2_PREFIX: ${{ vars.B2_PREFIX || '' }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_REGION: ${{ vars.R2_REGION }}
+          R2_BLOG_PREFIX: ${{ vars.R2_BLOG_PREFIX || 'archive/blog' }}
+          BLOG_RESOURCE_BASE_URL: ${{ vars.BLOG_RESOURCE_BASE_URL || ((secrets.B2_BUCKET_NAME != '' || secrets.B2_ACCESS_KEY_ID != '' || vars.B2_ENDPOINT != '') && 'https://blog-res.227wiki.eu.org' || 'https://res.227wiki.eu.org/archive/blog') }}
         run: python validate_r2.py

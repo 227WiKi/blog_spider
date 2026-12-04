@@ -159,13 +159,19 @@ def _restore(parsed, source_url, session, r2_client, execute, timeout, retries):
     state = live["state"]
     if state == "r2_ok":
         return {"status": "skipped_healthy"}
+    supports_conditional = bool(getattr(r2_client, "supports_conditional_writes", True))
     if state == "r2_missing":
-        condition = {"if_none_match": "*"}
-    elif state == "r2_corrupted" and live.get("get", {}).get("etag"):
-        etag = live["get"]["etag"]
-        if not etag.strip('"') or etag.strip('"') == "*" or etag.startswith("W/") or "," in etag:
-            return {"status": "live_check_failed", "reason": "R2 did not provide a strong object ETag"}
-        condition = {"if_match": etag}
+        condition = {"if_none_match": "*"} if supports_conditional else {}
+    elif state == "r2_corrupted":
+        if supports_conditional:
+            etag = live.get("get", {}).get("etag")
+            if not etag:
+                return {"status": "live_check_failed", "reason": f"Cannot safely update R2 object in state {state}", "live": live}
+            if not etag.strip('"') or etag.strip('"') == "*" or etag.startswith("W/") or "," in etag:
+                return {"status": "live_check_failed", "reason": "R2 did not provide a strong object ETag"}
+            condition = {"if_match": etag}
+        else:
+            condition = {}
     else:
         return {"status": "live_check_failed", "reason": f"Cannot safely update R2 object in state {state}", "live": live}
     upload = r2_client.put_object(parsed.object_key, source.data, filename=parsed.filename, verify_head=True, **condition)

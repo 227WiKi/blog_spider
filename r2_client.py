@@ -1,4 +1,4 @@
-"""Cloudflare R2 object operations using the S3-compatible API."""
+"""S3-compatible object operations for Backblaze B2 and Cloudflare R2."""
 from __future__ import annotations
 
 import base64
@@ -17,8 +17,39 @@ from urllib.parse import quote, urlsplit
 import requests
 from tqdm import tqdm
 
-from blog_resource_urls import r2_blog_prefix
+from blog_resource_urls import storage_backend_from_env
 from image_utils import TRANSIENT_STATUSES, content_length, validate_image_bytes
+
+DEFAULT_B2_ENDPOINT = "https://s3.us-east-005.backblazeb2.com"
+DEFAULT_B2_REGION = "us-east-005"
+DEFAULT_R2_REGION = "auto"
+DEFAULT_B2_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
+_B2_ENDPOINT_REGION_RE = re.compile(r"^s3\.([a-z0-9-]+)\.backblazeb2\.com$")
+
+
+def _env_str(name):
+    value = (os.getenv(name) or "").strip()
+    return value or None
+
+
+def _endpoint_hostname(endpoint):
+    if not endpoint:
+        return ""
+    try:
+        return (urlsplit(endpoint).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _is_b2_endpoint(endpoint):
+    hostname = _endpoint_hostname(endpoint)
+    return hostname == "backblazeb2.com" or hostname.endswith(".backblazeb2.com")
+
+
+def _infer_b2_region(endpoint):
+    match = _B2_ENDPOINT_REGION_RE.match(_endpoint_hostname(endpoint))
+    return match.group(1) if match else None
 
 
 @dataclass(frozen=True)
@@ -56,25 +87,86 @@ class R2UploadResult:
 
 
 class R2Client:
+    supports_conditional_writes = True
+
     def __init__(self, max_retries=3, retry_backoff=1.0):
         if max_retries < 1:
             raise ValueError("max_retries must be positive")
-        self.account_id = os.getenv("R2_ACCOUNT_ID")
-        self.access_key_id = os.getenv("R2_ACCESS_KEY_ID")
-        self.secret_access_key = os.getenv("R2_SECRET_ACCESS_KEY")
-        self.bucket_name = os.getenv("R2_BUCKET_NAME")
-        self.endpoint = os.getenv("R2_ENDPOINT")
-        self.root_folder_path = r2_blog_prefix()
+        raw_backend = (os.getenv("STORAGE_BACKEND") or "").strip().lower()
+        if raw_backend not in {"", "b2", "r2"}:
+            self._invalid_backend = raw_backend
+            self.backend = "r2"
+        else:
+            self._invalid_backend = None
+            self.backend = storage_backend_from_env() or "r2"
+
+        if self.backend == "b2":
+            self.account_id = None
+            self.access_key_id = _env_str("B2_ACCESS_KEY_ID")
+            self.secret_access_key = _env_str("B2_SECRET_ACCESS_KEY")
+            self.bucket_name = _env_str("B2_BUCKET_NAME")
+            self.endpoint = _env_str("B2_ENDPOINT")
+            self._explicit_region = _env_str("B2_REGION")
+            self.root_folder_path = os.environ["B2_PREFIX"].strip("/") if "B2_PREFIX" in os.environ else ""
+            if not self.endpoint and self.access_key_id and self.secret_access_key:
+                self.endpoint = DEFAULT_B2_ENDPOINT
+        else:
+            self.account_id = _env_str("R2_ACCOUNT_ID")
+            self.access_key_id = _env_str("R2_ACCESS_KEY_ID")
+            self.secret_access_key = _env_str("R2_SECRET_ACCESS_KEY")
+            self.bucket_name = _env_str("R2_BUCKET_NAME")
+            self.endpoint = _env_str("R2_ENDPOINT")
+            self._explicit_region = _env_str("R2_REGION")
+            self.root_folder_path = (
+                os.environ["R2_BLOG_PREFIX"].strip("/") if "R2_BLOG_PREFIX" in os.environ else "archive/blog"
+            )
+
+        self._has_explicit_cache_control = "BLOG_UPLOAD_CACHE_CONTROL" in os.environ
+        self._explicit_cache_control = (os.environ.get("BLOG_UPLOAD_CACHE_CONTROL") or "").strip() or None
         self.session = requests.Session()
         self.max_retries = max_retries
         self.retry_backoff = retry_backoff
+        self._synced_endpoint = None
+        self._sync_endpoint_defaults()
+
+    @property
+    def backend_label(self):
+        return "Backblaze B2" if (self.backend == "b2" or _is_b2_endpoint(self.endpoint)) else "R2"
+
+    def _sync_endpoint_defaults(self):
+        is_b2 = _is_b2_endpoint(self.endpoint)
+        inferred_region = _infer_b2_region(self.endpoint)
+        if self._explicit_region:
+            self.region = self._explicit_region
+        elif inferred_region:
+            self.region = inferred_region
+        elif self.backend == "b2":
+            self.region = DEFAULT_B2_REGION
+        else:
+            self.region = DEFAULT_R2_REGION
+        self.supports_conditional_writes = not is_b2
+        if self._has_explicit_cache_control:
+            self.upload_cache_control = self._explicit_cache_control
+        else:
+            self.upload_cache_control = DEFAULT_B2_CACHE_CONTROL if (self.backend == "b2" or is_b2) else None
+        self._synced_endpoint = self.endpoint
 
     def connect(self):
-        if not self.endpoint and self.account_id:
-            self.endpoint = f"https://{self.account_id}.r2.cloudflarestorage.com"
-        if not all((self.endpoint, self.access_key_id, self.secret_access_key, self.bucket_name)):
-            tqdm.write("[ERROR] Set R2_ACCOUNT_ID (or R2_ENDPOINT), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_BUCKET_NAME.")
+        if self._invalid_backend:
+            tqdm.write(f"[ERROR] Unsupported STORAGE_BACKEND: {self._invalid_backend!r}. Expected 'b2' or 'r2'.")
             return False
+        if self.backend == "b2":
+            if not self.endpoint and self.access_key_id and self.secret_access_key:
+                self.endpoint = DEFAULT_B2_ENDPOINT
+            if not all((self.endpoint, self.access_key_id, self.secret_access_key, self.bucket_name)):
+                tqdm.write("[ERROR] Set B2_ACCESS_KEY_ID, B2_SECRET_ACCESS_KEY, B2_BUCKET_NAME (and optionally B2_ENDPOINT).")
+                return False
+        else:
+            if not self.endpoint and self.account_id:
+                self.endpoint = f"https://{self.account_id}.r2.cloudflarestorage.com"
+            if not all((self.endpoint, self.access_key_id, self.secret_access_key, self.bucket_name)):
+                tqdm.write("[ERROR] Set R2_ACCOUNT_ID (or R2_ENDPOINT), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_BUCKET_NAME.")
+                return False
         try:
             parsed = urlsplit(self.endpoint)
             valid = (parsed.scheme == "https" and parsed.hostname and parsed.username is None
@@ -82,9 +174,12 @@ class R2Client:
         except ValueError:
             valid = False
         if not valid:
-            tqdm.write("[ERROR] R2_ENDPOINT must be an HTTPS origin without a path.")
+            endpoint_var = "B2_ENDPOINT" if self.backend == "b2" else "R2_ENDPOINT"
+            tqdm.write(f"[ERROR] {endpoint_var} must be an HTTPS origin without a path.")
             return False
         self.endpoint = self.endpoint.rstrip("/")
+        if self.endpoint != self._synced_endpoint:
+            self._sync_endpoint_defaults()
         return True
 
     @staticmethod
@@ -94,6 +189,7 @@ class R2Client:
     def _authorization_headers(self, method, canonical_uri, payload_hash, now, extra_signed_headers=None):
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
+        region = self.region or DEFAULT_R2_REGION
         headers = {"x-amz-content-sha256": payload_hash, "x-amz-date": amz_date}
         headers.update(extra_signed_headers or {})
         canonical = {name.lower(): " ".join(value.split()) for name, value in headers.items()}
@@ -104,13 +200,13 @@ class R2Client:
         canonical_request = "\n".join(
             [method, canonical_uri, "", canonical_headers, signed_headers, payload_hash]
         )
-        scope = f"{date_stamp}/auto/s3/aws4_request"
+        scope = f"{date_stamp}/{region}/s3/aws4_request"
         string_to_sign = "\n".join([
             "AWS4-HMAC-SHA256", amz_date, scope,
             hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
         ])
         key = ("AWS4" + self.secret_access_key).encode("utf-8")
-        for part in (date_stamp, "auto", "s3", "aws4_request"):
+        for part in (date_stamp, region, "s3", "aws4_request"):
             key = self._sign(key, part)
         signature = self._sign(key, string_to_sign).hex()
         headers["Authorization"] = (
@@ -120,7 +216,11 @@ class R2Client:
         return headers
 
     def build_object_key(self, remote_subfolder, filename):
-        return "/".join(part.strip("/") for part in (self.root_folder_path, remote_subfolder, filename) if part.strip("/"))
+        return "/".join(
+            part.strip("/")
+            for part in (self.root_folder_path or "", remote_subfolder or "", filename or "")
+            if part.strip("/")
+        )
 
     def canonical_uri_for_key(self, object_key):
         return "/" + quote(f"{self.bucket_name}/{object_key}", safe="/-_.~")
@@ -158,7 +258,7 @@ class R2Client:
             return True
         if error is None:
             error = f"HTTP {response.status_code}"
-        tqdm.write(f"[ERROR] R2 HeadBucket failed: {error}")
+        tqdm.write(f"[ERROR] {self.backend_label} HeadBucket failed: {error}")
         return False
 
     def _read_object(self, method, object_key):
@@ -188,7 +288,8 @@ class R2Client:
         return R2ObjectData(**self._read_object("GET", object_key))
 
     def put_object(self, object_key, content, *, content_type=None, validate_image=True,
-                   filename=None, verify_head=False, if_none_match=None, if_match=None):
+                   filename=None, verify_head=False, if_none_match=None, if_match=None,
+                   cache_control=None):
         if not self.connect():
             return R2UploadResult(False, object_key, error="R2 configuration is invalid")
         if not content:
@@ -203,6 +304,9 @@ class R2Client:
         content_type = content_type or mimetypes.guess_type(filename or object_key)[0] or "application/octet-stream"
         md5 = hashlib.md5(content)
         headers = {"Content-MD5": base64.b64encode(md5.digest()).decode("ascii"), "Content-Type": content_type}
+        effective_cache_control = self.upload_cache_control if cache_control is None else cache_control
+        if effective_cache_control:
+            headers["Cache-Control"] = effective_cache_control
         if if_none_match is not None:
             headers["If-None-Match"] = if_none_match
         if if_match is not None:
@@ -226,17 +330,21 @@ class R2Client:
                                       is_transient_error=observed.is_transient_error, **details)
         return R2UploadResult(True, **details)
 
-    def upload_file_result(self, local_path, remote_subfolder, *, validate_image=True, verify_head=False):
+    def upload_file_result(self, local_path, remote_subfolder, *, validate_image=True, verify_head=False,
+                           cache_control=None):
         path = Path(local_path)
         key = self.build_object_key(remote_subfolder, path.name)
         try:
             content = path.read_bytes()
         except OSError as error:
             return R2UploadResult(False, key, error=str(error))
-        return self.put_object(key, content, validate_image=validate_image, filename=path.name, verify_head=verify_head)
+        return self.put_object(key, content, validate_image=validate_image, filename=path.name,
+                               verify_head=verify_head, cache_control=cache_control)
 
-    def upload_file(self, local_path, remote_subfolder, *, validate_image=True, verify_head=False):
-        result = self.upload_file_result(local_path, remote_subfolder, validate_image=validate_image, verify_head=verify_head)
+    def upload_file(self, local_path, remote_subfolder, *, validate_image=True, verify_head=False,
+                    cache_control=None):
+        result = self.upload_file_result(local_path, remote_subfolder, validate_image=validate_image,
+                                         verify_head=verify_head, cache_control=cache_control)
         if not result.ok:
             tqdm.write(f"[ERROR] {result.object_key}: {result.error}")
         return result.ok

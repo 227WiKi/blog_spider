@@ -9,7 +9,10 @@ def main():
     if not client.check_bucket_access():
         return 1
 
-    print("[OK] R2 credentials and bucket access are valid.")
+    print(
+        f"[OK] {client.backend_label} credentials and bucket access are valid "
+        f"(bucket={client.bucket_name}, region={client.region}, prefix={client.root_folder_path!r})."
+    )
     return 0
 
 

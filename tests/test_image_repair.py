@@ -114,3 +114,39 @@ class ImageRepairTests(unittest.TestCase):
             repair_images([self.resource, other], self.locator, self.storage, execute=True, max_repairs=1)
         self.storage.put_object.assert_not_called()
         self.session.get.assert_not_called()
+
+    def test_b2_without_conditional_writes_omits_precondition_headers(self):
+        expected = validate_image_bytes(self.data).sha256
+        self.storage.supports_conditional_writes = False
+        for head, data in (
+            (R2ObjectInfo(False, KEY, 404), None),
+            (R2ObjectInfo(True, KEY, 200), R2ObjectData(True, KEY, 200, etag='"bad"', data=b'bad')),
+            (R2ObjectInfo(True, KEY, 200), R2ObjectData(True, KEY, 200, etag=None, data=b'bad')),
+        ):
+            with self.subTest(head_exists=head.exists, etag=getattr(data, 'etag', None)):
+                self.storage.put_object.reset_mock()
+                self.storage.head_object.return_value = head
+                self.storage.get_object.return_value = data
+                verified = {
+                    'status': 'healthy',
+                    'r2_check': {'state': 'r2_ok', 'validation': {'sha256': expected}},
+                    'public_check': {'validation': {'sha256': expected}},
+                }
+                with patch('image_repair.check_image_resource', return_value=verified) as verify:
+                    result, = repair_images([self.resource], self.locator, self.storage, execute=True)
+                self.assertEqual((result['status'], result['object_key']), ('repaired_verified', KEY))
+                self.storage.put_object.assert_called_once_with(
+                    KEY, self.data, filename='mobPhoto.png', verify_head=True
+                )
+                kwargs = self.storage.put_object.call_args.kwargs
+                self.assertNotIn('if_none_match', kwargs)
+                self.assertNotIn('if_match', kwargs)
+                self.assertTrue(verify.call_args.kwargs['force_r2_get'])
+
+    def test_b2_skips_healthy_object_without_uploading(self):
+        self.storage.supports_conditional_writes = False
+        self.storage.head_object.return_value = R2ObjectInfo(True, KEY, 200)
+        self.storage.get_object.return_value = R2ObjectData(True, KEY, 200, etag='"healthy"', data=self.data)
+        result, = repair_images([self.resource], self.locator, self.storage, execute=True)
+        self.assertEqual(result['status'], 'skipped_healthy')
+        self.storage.put_object.assert_not_called()

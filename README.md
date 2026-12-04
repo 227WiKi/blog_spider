@@ -52,13 +52,38 @@ Updated from [227-blog-generator](https://github.com/zzzhxxx/227-blog-generator)
 pip install -r requirements.txt
 ```
 
-### Configure Cloudflare R2
+### Configure Backblaze B2 (or legacy Cloudflare R2)
 
-Create an R2 API token with Object Read & Write access to the blog resource
-bucket. The scraper uploads objects below `archive/blog/<author>/<filename>` and
-writes public URLs below `https://res.227wiki.eu.org/archive/blog`.
+The scraper supports Backblaze B2 via its S3-compatible API (preferred when
+`B2_*` is configured) and retains Cloudflare R2 as a backward-compatible
+fallback.
 
-#### Sample .env
+For Backblaze B2, create an Application Key with Read & Write access to the
+blog media bucket (`227wiki-blog` in `us-east-005`). The scraper uploads
+objects at `<author>/<filename>` (empty prefix by default) with
+`Cache-Control: public, max-age=31536000, immutable` and writes public URLs
+below `https://blog-res.227wiki.eu.org` (fronted by Cloudflare Proxy +
+Transform Rule rewriting `/<path>` to `/file/227wiki-blog/<path>`).
+
+#### Sample .env (Backblaze B2)
+
+```
+B2_ENDPOINT=https://s3.us-east-005.backblazeb2.com
+B2_BUCKET_NAME=227wiki-blog
+B2_ACCESS_KEY_ID=xxxxxxxxxxxxxxxxxxxxxxxxx
+B2_SECRET_ACCESS_KEY=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+# Optional overrides (B2_REGION is inferred from B2_ENDPOINT when omitted)
+B2_PREFIX=
+BLOG_RESOURCE_BASE_URL=https://blog-res.227wiki.eu.org
+# B2_REGION=us-east-005
+# BLOG_UPLOAD_CACHE_CONTROL=public, max-age=31536000, immutable
+```
+
+#### Sample .env (Cloudflare R2 fallback)
+
+If no `B2_*` variables are configured (or `STORAGE_BACKEND=r2` is set), the
+client falls back to Cloudflare R2 (`archive/blog/<author>/<filename>`):
 
 ```
 R2_ACCOUNT_ID=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
@@ -70,13 +95,14 @@ R2_BUCKET_NAME=archive
 BLOG_RESOURCE_BASE_URL=https://res.227wiki.eu.org/archive/blog
 R2_BLOG_PREFIX=archive/blog
 # R2_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
+# R2_REGION=auto
 ```
 
-`BLOG_RESOURCE_BASE_URL` is the single public URL setting. `R2_BLOG_PREFIX` is
-the object-key prefix inside the configured bucket; it is not included twice by
-the URL builder.
+`BLOG_RESOURCE_BASE_URL` is the single public URL setting. `B2_PREFIX` (or
+`R2_BLOG_PREFIX` for R2) is the object-key prefix inside the configured bucket;
+it is not included twice by the URL builder.
 
-### Test URL mapping and R2 signing
+### Test URL mapping and storage signing
 
 ```
 python -m unittest discover -s tests
@@ -89,16 +115,39 @@ or changing any object, run:
 python validate_r2.py
 ```
 
-GitHub Actions also provides a read-only `Validate R2 Migration` workflow. A
-push to the `codex/r2-action-validation` branch runs the unit tests and the same
-R2 bucket check, but never runs the scraper or pushes generated posts to the
-blog repository.
+GitHub Actions also provides a read-only `Validate R2 Migration` workflow
+(`.github/workflows/validate-r2.yml`) that runs the unit tests and the same
+bucket check via `workflow_dispatch` without running the scraper or pushing
+generated posts.
 
 ### Get blogs
 
 ```
 python main.py
 ```
+
+### Migrate R2 URLs to Backblaze B2
+
+Use `migrate_r2_to_b2_urls.py` to rewrite recognized Cloudflare R2 blog URLs
+(`https://res.227wiki.eu.org/archive/blog/<author>/<filename>`) to the new B2
+public domain (`https://blog-res.227wiki.eu.org/<author>/<filename>`). The
+command is a dry-run unless `--write` is supplied; it preserves query strings,
+fragments, and percent-encoding, skips `.git`, `node_modules`, and `.venv`,
+reports unrecognized URLs without changing them, and never touches legacy AList
+URLs.
+
+```
+python migrate_r2_to_b2_urls.py . ../blog/source/_posts \
+  ../blog/_config.Acrylic.yml ../blog/_config.anzhiyu.yml \
+  ../227wiki-astro/src/content/blog
+
+python migrate_r2_to_b2_urls.py --write . ../blog/source/_posts \
+  ../blog/_config.Acrylic.yml ../blog/_config.anzhiyu.yml \
+  ../227wiki-astro/src/content/blog
+```
+
+Use `--old-base-url`, `--new-base-url`, and `--show-all` to override defaults
+or display every unique mapping.
 
 ### Migrate legacy AList URLs
 
@@ -122,13 +171,13 @@ on manual dispatch, one run at a time.
 
 | Repository | Role |
 | --- | --- |
-| `227WiKi/blog_spider` | Scrapes, uploads media to R2, stores untranslated originals by member |
+| `227WiKi/blog_spider` | Scrapes, uploads media to Backblaze B2 (or R2 fallback), stores untranslated originals by member |
 | `227WiKi/blog` (`source/_posts/`) | Authoritative Markdown, builds the Hexo site |
 | `227WiKi/227wiki-astro` (`src/content/blog/`) | Byte-identical mirror, builds the Wiki |
 
 Each run:
 
-1. runs the unit tests, then scrapes new posts and uploads their media to R2;
+1. runs the unit tests, then scrapes new posts and uploads their media to Backblaze B2 (or R2 fallback);
 2. checks out both target repositories;
 3. adds the scraped originals to the blog repository, then commits their
    untranslated backups to `blog_spider/<member_id>/<post_id>.md` alongside
@@ -199,8 +248,13 @@ Configure these in the `227WiKi/blog_spider` repository settings.
 | `API_TOKEN_GITHUB` | secret | Checkout and push for both target repositories. Needs `contents: write` on `227WiKi/blog` and `227WiKi/227wiki-astro`. |
 | `ASTRO_BLOG_BRANCH` | optional variable | Branch of `227WiKi/227wiki-astro` that receives the mirror. Defaults to `main`. |
 | `GEMINI_MODEL` | optional variable | Gemini model ID. Defaults to `gemini-4-hydrogen`. |
-| `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME` | secrets | Media upload (unchanged). |
-| `R2_ENDPOINT` | variable | Optional R2 endpoint override (unchanged). |
+| `B2_BUCKET_NAME`, `B2_ACCESS_KEY_ID`, `B2_SECRET_ACCESS_KEY` | secrets | Backblaze B2 media upload (preferred once configured). |
+| `B2_ENDPOINT` | optional variable | Backblaze B2 S3 endpoint. Defaults to `https://s3.us-east-005.backblazeb2.com` when B2 secrets are set. |
+| `B2_REGION` | optional variable | Backblaze B2 signing region. Inferred from `B2_ENDPOINT` (e.g. `us-east-005`) when omitted. |
+| `B2_PREFIX` | optional variable | Object-key prefix inside the B2 bucket. Defaults to `""`. |
+| `BLOG_RESOURCE_BASE_URL` | optional variable | Public blog media base URL. Defaults to `https://blog-res.227wiki.eu.org` when B2 is configured (or `https://res.227wiki.eu.org/archive/blog` on R2 fallback). |
+| `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME` | secrets (legacy fallback) | Cloudflare R2 media upload fallback until B2 secrets are configured. |
+| `R2_ENDPOINT`, `R2_REGION`, `R2_BLOG_PREFIX` | optional variables (legacy fallback) | Optional R2 endpoint, region (`auto`), and prefix (`archive/blog`) overrides. |
 
 A token without access to the Astro repository only fails the Astro steps;
 scraping, translation and the blog repository keep working, and the mirror is

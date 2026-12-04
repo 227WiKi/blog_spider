@@ -12,7 +12,7 @@ from r2_client import R2ObjectData, R2ObjectInfo
 from test_post_contract import FILENAME, PHOTO, PHOTO_2
 from test_r2_client import http_response, png_bytes
 
-KEY = 'archive/blog/mao/mobPhoto.png'
+KEY = 'mao/mobPhoto.png'
 
 
 class ImageHealthTests(unittest.TestCase):
