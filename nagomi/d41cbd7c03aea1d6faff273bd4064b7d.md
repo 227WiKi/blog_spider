@@ -6,7 +6,7 @@ categories:
 - 成员博客
 - 西條和
 description: きーっくっシャンプーの匂いがしたオリコンウィークリーチャート8位となったそうです！...
-cover: https://res.227wiki.eu.org/archive/blog/nagomi/a0a6ea481da85f6f2435821e7c143.jpg 
+cover: https://blog-res.227wiki.eu.org/nagomi/a0a6ea481da85f6f2435821e7c143.jpg 
 ---
 <div class="blog_detail__main">
 <br/>
@@ -379,7 +379,7 @@ cover: https://res.227wiki.eu.org/archive/blog/nagomi/a0a6ea481da85f6f2435821e7c
 ふぁい<br/>
 <br/>
 <br/>
-<img src="https://res.227wiki.eu.org/archive/blog/nagomi/a0a6ea481da85f6f2435821e7c143.jpg"><br/>
+<img src="https://blog-res.227wiki.eu.org/nagomi/a0a6ea481da85f6f2435821e7c143.jpg"><br/>
 <br/>
 <br/>
 <br/>

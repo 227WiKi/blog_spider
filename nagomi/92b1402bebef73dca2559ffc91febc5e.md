@@ -6,7 +6,7 @@ categories:
 - 成员博客
 - 西條和
 description:                       merry Christmas.:*はじめまして、ナナブンノニジュウニの西條和です。兵庫県出身です。なごみんと呼ばれています。好きな食べ物はツ...
-cover: https://res.227wiki.eu.org/archive/blog/nagomi/be3503ae7404d107893bb4874c2a0.jpg 
+cover: https://blog-res.227wiki.eu.org/nagomi/be3503ae7404d107893bb4874c2a0.jpg 
 ---
 <div class="blog_detail__main">
 <br/>
@@ -15,7 +15,7 @@ cover: https://res.227wiki.eu.org/archive/blog/nagomi/be3503ae7404d107893bb4874c
 <br/>
 <br/>
 <br/>
-<img src="https://res.227wiki.eu.org/archive/blog/nagomi/be3503ae7404d107893bb4874c2a0.jpg"><br/>
+<img src="https://blog-res.227wiki.eu.org/nagomi/be3503ae7404d107893bb4874c2a0.jpg"><br/>
 <br/>
 <br/>
 <br/>
