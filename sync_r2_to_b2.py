@@ -203,7 +203,10 @@ class S3Client:
                 raise MigrationError(f"{self.bucket.label} ListObjectsV2: invalid listing ({exc})") from None
 
     def get_object(self, obj):
-        headers, body = self._request("GetObject", "GET", key=obj.key)
+        # Disable transport compression so the raw response matches the stored object.
+        headers, body = self._request(
+            "GetObject", "GET", key=obj.key, extra_headers={"Accept-Encoding": "identity"},
+        )
         length = headers.get("Content-Length")
         if length is not None:
             try:

@@ -47,6 +47,7 @@ def response(status=200, body=b"", **headers):
     result._content = body
     result._content_consumed = True
     result.raw = Mock()
+    result.raw._original_response = None
     result.raw.read.return_value = body
     return result
 
@@ -78,11 +79,15 @@ class ClientTests(unittest.TestCase):
         self.send = adapter.start()
         self.addCleanup(adapter.stop)
 
-    def assert_signature(self, request, bucket, uri, query):
+    def assert_signature(self, request, bucket, uri, query, *, accept_encoding=None):
         payload_hash = hashlib.sha256(b"").hexdigest()
         names = "host;x-amz-content-sha256;x-amz-date"
+        encoding_header = ""
+        if accept_encoding is not None:
+            names = "accept-encoding;" + names
+            encoding_header = f"accept-encoding:{accept_encoding}\n"
         canonical = (
-            f"GET\n{uri}\n{query}\nhost:{urlsplit(bucket.endpoint).netloc}\n"
+            f"GET\n{uri}\n{query}\n{encoding_header}host:{urlsplit(bucket.endpoint).netloc}\n"
             f"x-amz-content-sha256:{payload_hash}\nx-amz-date:20261203T123456Z\n\n{names}\n{payload_hash}"
         )
         scope = f"20261203/{bucket.region}/s3/aws4_request"
@@ -117,7 +122,7 @@ class ClientTests(unittest.TestCase):
                 request = self.send.call_args.args[1]
                 uri = "/" + bucket.name + suffix
                 self.assertEqual(request.url, bucket.endpoint + uri)
-                self.assert_signature(request, bucket, uri, "")
+                self.assert_signature(request, bucket, uri, "", accept_encoding="identity")
 
     def test_listing_pages_encode_and_sign_query_with_opaque_token(self):
         prefix = "archive/blog/日本 +/"
@@ -199,6 +204,20 @@ class ClientTests(unittest.TestCase):
                 with self.assertRaisesRegex(sync.MigrationError, error):
                     client.get_object(sync.ObjectInfo("a.jpg", size, etag))
 
+    def test_get_object_overrides_default_accept_encoding_for_plain_text(self):
+        body = b"plain-text caption\n"
+        etag = hashlib.md5(body).hexdigest()
+        self.send.return_value = response(body=body, **{"Content-Type": "text/plain",
+                                                        "Content-Length": str(len(body)), "ETag": etag})
+        with sync.S3Client(R2, read_only=True) as client:
+            session = client._session()
+            self.assertIn("gzip", session.headers["Accept-Encoding"])
+            _, downloaded, digest = client.get_object(sync.ObjectInfo("caption.txt", len(body), etag))
+        request = self.send.call_args.args[1]
+        self.assertEqual(request.headers["Accept-Encoding"], "identity")
+        self.assertEqual(downloaded, body)
+        self.assertEqual(digest.hexdigest(), etag)
+
     def test_preserves_encoded_bytes_and_sends_integrity_headers_without_conditions(self):
         raw = gzip.compress(DATA)
         digest = hashlib.md5(raw)
@@ -210,7 +229,8 @@ class ClientTests(unittest.TestCase):
             headers, body, md5 = source.get_object(sync.ObjectInfo("a.jpg", len(raw), digest.hexdigest()))
             self.assertEqual(dest.put_object("a.jpg", body, md5, headers, cache_control), digest.hexdigest())
         download.raw.read.assert_called_once_with(decode_content=False)
-        upload = self.send.call_args.args[1]
+        get_request, upload = [call.args[1] for call in self.send.call_args_list]
+        self.assertEqual(get_request.headers["Accept-Encoding"], "identity")
         self.assertEqual(upload.body, raw)
         self.assertEqual(upload.headers["Content-Length"], str(len(raw)))
         self.assertEqual(upload.headers["Content-MD5"], base64.b64encode(digest.digest()).decode())
